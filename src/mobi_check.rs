@@ -619,10 +619,20 @@ fn check_cover_image(
 
         // For the thumbnail (EXTH 202) specifically, verify the record is
         // a small downscaled image. A 1072x1448 cover reused as a thumb
-        // was the original Vader Down bug. We only check rough bounds;
-        // the dimensions have to come from a JPEG SOF marker scan.
-        if rtype == 202 && is_jpeg && is_comic {
-            if let Some((w, h)) = parse_jpeg_dimensions(rec) {
+        // was the original Vader Down bug. We only check rough bounds; the
+        // dimensions come from each format's header (JPEG SOF, PNG IHDR,
+        // GIF logical screen descriptor).
+        if rtype == 202 && is_comic {
+            let dimensions = if is_jpeg {
+                parse_jpeg_dimensions(rec)
+            } else if is_png {
+                parse_png_dimensions(rec)
+            } else if is_gif {
+                parse_gif_dimensions(rec)
+            } else {
+                None
+            };
+            if let Some((w, h)) = dimensions {
                 let long_edge = w.max(h);
                 if long_edge > 800 {
                     report.fail(format!(
@@ -718,6 +728,26 @@ fn parse_jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+/// PNG dimensions from the IHDR chunk.
+fn parse_png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 24 || !data.starts_with(b"\x89PNG\r\n\x1a\n") || &data[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(data[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(data[20..24].try_into().ok()?);
+    Some((w, h))
+}
+
+/// GIF dimensions from the logical screen descriptor.
+fn parse_gif_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 10 || !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
+        return None;
+    }
+    let w = u16::from_le_bytes([data[6], data[7]]) as u32;
+    let h = u16::from_le_bytes([data[8], data[9]]) as u32;
+    Some((w, h))
 }
 
 fn first_image_record(section: &MobiSection, record0: &[u8]) -> Option<u32> {
@@ -1516,15 +1546,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn raw_png_cover_record_is_rejected() {
-        let png = include_bytes!("../tests/fixtures/palette-cover.png");
-        // Only the SOI matters here; the thumbnail dimension scan is
-        // JPEG-only and is skipped for non-comic books.
-        let jpeg = [0xFF, 0xD8, 0xFF, 0xD9];
-        let thumb_offset = png.len() as u32;
-        let mut data = png.to_vec();
-        data.extend_from_slice(&jpeg);
+    /// Run the cover/thumbnail check over two synthetic image records.
+    fn check_cover_and_thumbnail(cover: &[u8], thumbnail: &[u8], is_comic: bool) -> CheckReport {
+        let thumb_offset = cover.len() as u32;
+        let mut data = cover.to_vec();
+        data.extend_from_slice(thumbnail);
 
         let palmdb = PalmDb {
             offsets: vec![0, thumb_offset],
@@ -1542,7 +1568,44 @@ mod tests {
             kf8_boundary: None,
         };
         let mut report = CheckReport::default();
-        check_cover_image(&section, &palmdb, &data, Some(0), false, false, &mut report);
+        check_cover_image(
+            &section,
+            &palmdb,
+            &data,
+            Some(0),
+            is_comic,
+            false,
+            &mut report,
+        );
+        report
+    }
+
+    /// A PNG signature and IHDR carrying only the dimensions.
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.extend_from_slice(&13u32.to_be_bytes());
+        data.extend_from_slice(b"IHDR");
+        data.extend_from_slice(&width.to_be_bytes());
+        data.extend_from_slice(&height.to_be_bytes());
+        data.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, no interlace
+        data
+    }
+
+    /// A GIF header and logical screen descriptor carrying only the dimensions.
+    fn gif_header(width: u16, height: u16) -> Vec<u8> {
+        let mut data = b"GIF89a".to_vec();
+        data.extend_from_slice(&width.to_le_bytes());
+        data.extend_from_slice(&height.to_le_bytes());
+        data.extend_from_slice(&[0, 0, 0]); // no global color table
+        data
+    }
+
+    #[test]
+    fn raw_png_cover_record_is_rejected() {
+        let png = include_bytes!("../tests/fixtures/palette-cover.png");
+        // Only the SOI matters here; the thumbnail size scan is skipped for
+        // non-comic books.
+        let report = check_cover_and_thumbnail(png, &[0xFF, 0xD8, 0xFF, 0xD9], false);
 
         assert!(
             report
@@ -1556,6 +1619,56 @@ mod tests {
         assert!(
             !report.p0_errors.iter().any(|e| e.contains("EXTH 202")),
             "a PNG thumbnail record must stay accepted, got: {:?}",
+            report.p0_errors
+        );
+    }
+
+    #[test]
+    fn small_png_thumbnail_is_accepted() {
+        let png = include_bytes!("../tests/fixtures/palette-cover.png");
+        let report = check_cover_and_thumbnail(&[0xFF, 0xD8, 0xFF, 0xD9], png, true);
+        assert!(
+            !report.has_errors(),
+            "a valid 64x80 PNG thumbnail must pass, got: {:?}",
+            report.p0_errors
+        );
+    }
+
+    #[test]
+    fn small_gif_thumbnail_is_accepted() {
+        let gif = make_test_gif();
+        let report = check_cover_and_thumbnail(&[0xFF, 0xD8, 0xFF, 0xD9], &gif, true);
+        assert!(
+            !report.has_errors(),
+            "a valid 64x80 GIF thumbnail must pass, got: {:?}",
+            report.p0_errors
+        );
+    }
+
+    #[test]
+    fn oversized_png_thumbnail_is_rejected() {
+        let report =
+            check_cover_and_thumbnail(&[0xFF, 0xD8, 0xFF, 0xD9], &png_header(1000, 1400), true);
+        assert!(
+            report
+                .p0_errors
+                .iter()
+                .any(|e| e.contains("EXTH 202") && e.contains("1000x1400")),
+            "a full-size PNG thumbnail must be rejected, got: {:?}",
+            report.p0_errors
+        );
+    }
+
+    #[test]
+    fn oversized_gif_thumbnail_is_rejected() {
+        let report =
+            check_cover_and_thumbnail(&[0xFF, 0xD8, 0xFF, 0xD9], &gif_header(1000, 1400), true);
+        assert!(
+            report
+                .p0_errors
+                .iter()
+                .any(|e| e.contains("EXTH 202") && e.contains("1000x1400")),
+            "a full-size GIF thumbnail must be rejected, got: {:?}",
             report.p0_errors
         );
     }
