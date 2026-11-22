@@ -990,6 +990,31 @@ fn a_cross_reference_to_a_missing_headword_stays_dead() {
     );
 }
 
+/// An anchor can be both a link and a target. kindlegen decides that its id
+/// stays while the source `href` is still there; the dictionary builder then
+/// replaces that `href` with `filepos`, so the final id strip has to treat the
+/// resolved `filepos` as the same evidence. Without this, the source id is
+/// dropped only because resolution happened first.
+#[test]
+fn a_link_anchor_keeps_its_source_id_after_href_becomes_filepos() {
+    let blob = dict_blob("xref_id_href");
+    let link = kf7_links(&blob)
+        .into_iter()
+        .find(|link| link.label == "zeta")
+        .expect("the fixture's cross-file link");
+    let tag_end = blob[link.tag_start..]
+        .find('>')
+        .map(|end| link.tag_start + end)
+        .expect("link tag has no close");
+    let tag = &blob[link.tag_start..tag_end];
+
+    assert!(
+        tag.contains("id=\"ref-zeta\""),
+        "kindlegen keeps an id on an anchor whose href becomes filepos; got {tag:?}"
+    );
+    assert!(tag.contains("filepos="), "link was not resolved: {tag:?}");
+}
+
 /// Every internal link is rewritten: a MOBI6 reader ignores href entirely,
 /// so one left behind is dead however well-formed it looks.
 #[test]

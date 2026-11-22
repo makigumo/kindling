@@ -5195,8 +5195,9 @@ fn strip_idx_markup_impl(html: &str, drop_source_ids: bool) -> String {
 
     // Strip source ids, as kindlegen does, after the class/style pass and
     // the whitespace collapse. An id is kept only on the elements kindlegen
-    // keeps it on: form controls and elements carrying href, onclick or
-    // title. Every other id is dropped, with the whitespace that preceded it
+    // keeps it on: form controls and elements carrying href (or the filepos
+    // that href became), onclick or title. Every other id is dropped, with
+    // the whitespace that preceded it
     // left as one space (kindlegen's own spacing: `<span id="a">` becomes
     // `<span >`). Running after the class strip is deliberate: the Wadoku
     // source writes `<div class="subheadword" id="N">`, and the class pass
@@ -5252,6 +5253,8 @@ fn strip_idx_markup_impl(html: &str, drop_source_ids: bool) -> String {
 /// kindlegen keeps `id` only on `form`, `input` and `select`, or when the
 /// element carrying it also has `href`, `onclick` or `title` (verified
 /// against the validator at `0x1001CAEB0` and with kindlegen probes).
+/// `filepos` counts as `href`: the assembler resolves a source href before
+/// this final pass, and the id kindlegen kept must survive that rewrite.
 /// Everything else loses the attribute but keeps its leading whitespace, so
 /// the surrounding tag shape does not change beyond the dropped token.
 ///
@@ -5534,6 +5537,10 @@ fn strip_ids_from_open_tag(tag: &str, name: &str) -> Option<IdTagEdit> {
     ) || attrs.iter().any(|&(start, end, _, _)| {
         let attr = &tag[start..end];
         attr.eq_ignore_ascii_case("href")
+            // Resolution replaces a source href with the same-width filepos
+            // before the final strip; the generated attribute is the same
+            // evidence that kindlegen used when it decided to keep the id.
+            || attr.eq_ignore_ascii_case("filepos")
             || attr.eq_ignore_ascii_case("onclick")
             || attr.eq_ignore_ascii_case("title")
     });
