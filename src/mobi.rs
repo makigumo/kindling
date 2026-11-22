@@ -321,6 +321,15 @@ fn build_dictionary_mobi(
         });
 
         if let Ok(mut data) = data {
+            // A PNG cover record makes the device's full-screen back-cover
+            // view blank, so transcode the cover before it joins the image
+            // pool. Inline PNGs are left untouched.
+            if cover_href.as_deref() == Some(href.as_str())
+                && let Some(jpeg) = normalize_cover_image(&data)
+            {
+                eprintln!("{href}: PNG cover converted to JPEG for the device cover page");
+                data = jpeg;
+            }
             // Give the image the JFIF header the firmware expects. This runs
             // before the cap check below, so the cap is measured on the bytes
             // that actually ship (issue #43).
@@ -1084,6 +1093,15 @@ fn build_book_mobi(
         });
 
         if let Ok(mut data) = data {
+            // A PNG cover record makes the device's full-screen back-cover
+            // view blank, so transcode the cover before it joins the image
+            // pool. Inline PNGs are left untouched.
+            if cover_href.as_deref() == Some(href.as_str())
+                && let Some(jpeg) = normalize_cover_image(&data)
+            {
+                eprintln!("{href}: PNG cover converted to JPEG for the device cover page");
+                data = jpeg;
+            }
             // Give the image the JFIF header the firmware expects: DPI units
             // rather than bare aspect ratio, which is what a cover needs to
             // appear on the lock screen. Runs before the cap check below, so
@@ -2287,22 +2305,32 @@ pub(crate) fn fit_ld_image(data: &[u8], requested_quality: u8) -> Option<LdFit> 
         return None;
     }
     let img = image::load_from_memory(data).ok()?;
+    encode_jpeg_within_cap(img, requested_quality)
+}
+
+/// Re-encode a PNG cover as JPEG before it becomes an image record.
+///
+/// The device's full-screen back-cover view renders a PNG cover record as a
+/// blank page, even when the PNG is opaque. The same pixels encoded as JPEG
+/// display, so every PNG cover is transcoded rather than only palette or
+/// transparent ones. Returns `None` for JPEGs and anything that is not a
+/// decodable PNG, leaving those records byte-identical.
+pub(crate) fn normalize_cover_image(data: &[u8]) -> Option<Vec<u8>> {
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let img = image::load_from_memory(data).ok()?;
+    encode_jpeg_within_cap(img, LD_DEFAULT_QUALITY).map(|fit| fit.data)
+}
+
+/// Encode a decoded image as a JPEG record that fits the LD cap, scaling only
+/// when quality alone cannot get there.
+fn encode_jpeg_within_cap(img: image::DynamicImage, requested_quality: u8) -> Option<LdFit> {
     // Alpha cannot survive the JPEG re-encode; flatten onto white so a
-    // transparent PNG does not come back with a black background.
-    let flattened = match img {
-        image::DynamicImage::ImageRgba8(_) | image::DynamicImage::ImageLumaA8(_) => {
-            let rgba = img.to_rgba8();
-            let (w, h) = rgba.dimensions();
-            let mut rgb = image::RgbImage::new(w, h);
-            for (x, y, px) in rgba.enumerate_pixels() {
-                let a = px[3] as u32;
-                let blend = |c: u8| (((c as u32 * a) + 255 * (255 - a)) / 255) as u8;
-                rgb.put_pixel(x, y, image::Rgb([blend(px[0]), blend(px[1]), blend(px[2])]));
-            }
-            image::DynamicImage::ImageRgb8(rgb)
-        }
-        other => other,
-    };
+    // transparent PNG does not come back with a black background. The shared
+    // helper covers every alpha-bearing color type, including the 16-bit ones
+    // the old two-variant match missed.
+    let flattened = crate::comic::flatten_alpha_onto_white(img);
     // Walk quality down from what the caller asked for until it fits. The floor
     // keeps a pathological source from being ground into mush.
     let ladder = quality_ladder(requested_quality);

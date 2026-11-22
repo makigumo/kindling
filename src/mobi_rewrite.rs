@@ -1168,6 +1168,15 @@ fn plan_changes(
         if !is_recognized_image(new_cover) {
             return Err(RewriteError::UnsupportedCoverFormat);
         }
+        // A PNG cover record renders as a blank full-screen page on the
+        // device even when the PNG is opaque, so transcode it before the cap
+        // check. Without this, --cover could put back the exact record a
+        // build now avoids.
+        let png_jpeg = crate::mobi::normalize_cover_image(new_cover);
+        if png_jpeg.is_some() {
+            eprintln!("cover: PNG converted to JPEG for the device cover page");
+        }
+        let new_cover: &[u8] = png_jpeg.as_deref().unwrap_or(new_cover);
         // Hold the cover to the same 128 KB record cap the build path
         // enforces. An image record over it closes the reader mid-book
         // (issue #25), and --cover was the one way to put one there.
@@ -2031,6 +2040,36 @@ mod tests {
             out_bytes.len()
         };
         assert_eq!(&out_bytes[start..end], &new_cover[..]);
+    }
+
+    #[test]
+    fn png_cover_replacement_is_stored_as_jpeg() {
+        let input = build_book_with_cover("pngcover", [128, 128, 128]);
+        let output = input.with_file_name("pngcover_out.azw3");
+        let png = include_bytes!("../tests/fixtures/palette-cover.png").to_vec();
+        let updates = MetadataUpdates {
+            cover_image: Some(png),
+            ..Default::default()
+        };
+        let report = rewrite_mobi_metadata(&input, &output, &updates).unwrap();
+        assert!(report.cover_updated);
+
+        let out_bytes = fs::read(&output).unwrap();
+        let parsed = parse_mobi(&out_bytes).unwrap();
+        let idx = parsed.cover_record_idx.unwrap();
+        let start = parsed.record_offsets[idx] as usize;
+        let end = if idx + 1 < parsed.record_offsets.len() {
+            parsed.record_offsets[idx + 1] as usize
+        } else {
+            out_bytes.len()
+        };
+        assert_eq!(
+            &out_bytes[start..start + 2],
+            &[0xFF, 0xD8],
+            "--cover must transcode a PNG to JPEG, not install it raw"
+        );
+        let decoded = image::load_from_memory(&out_bytes[start..end]).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (64, 80));
     }
 
     /// Encode a solid-color JPEG the `image` crate can read back, which the

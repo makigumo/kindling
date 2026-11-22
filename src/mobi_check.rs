@@ -588,15 +588,29 @@ fn check_cover_image(
                 continue;
             }
         };
-        // JPEG SOI: FF D8, PNG: 89 50 4E 47.
-        let is_jpeg = rec.len() >= 2 && rec[0] == 0xFF && rec[1] == 0xD8;
-        let is_png =
-            rec.len() >= 4 && rec[0] == 0x89 && rec[1] == 0x50 && rec[2] == 0x4E && rec[3] == 0x47;
-        if !is_jpeg && !is_png {
+        // JPEG SOI: FF D8. GIF: GIF87a / GIF89a. PNG: 89 50 4E 47.
+        let is_jpeg = rec.starts_with(&[0xFF, 0xD8]);
+        let is_gif = rec.starts_with(b"GIF87a") || rec.starts_with(b"GIF89a");
+        let is_png = rec.starts_with(b"\x89PNG");
+        // kindlegen emits both JPEG and GIF covers, and the firmware has a
+        // GIF decoder. A PNG cover record, by contrast, renders as a blank
+        // full-screen back-cover page even though PNG is a supported image
+        // format elsewhere. Thumbnails do not share that back-cover path, so
+        // keep accepting PNG there.
+        let is_cover = rtype == 201;
+        let accepted = is_jpeg || is_gif || (!is_cover && is_png);
+        if !accepted {
+            let (kind, expected) = if is_cover {
+                ("cover", "JPEG or GIF")
+            } else {
+                ("thumbnail", "JPEG, PNG, or GIF")
+            };
             report.fail(format!(
-                "EXTH {}: cover/thumb record {} is not a JPEG or PNG (first bytes {:02X?})",
+                "EXTH {}: {} record {} is not a {} (first bytes {:02X?})",
                 rtype,
+                kind,
                 idx,
+                expected,
                 &rec[..rec.len().min(4)]
             ));
         } else {
@@ -1369,5 +1383,180 @@ mod tests {
             report.warnings
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build a minimal book whose OPF manifest carries `cover`.
+    fn build_book_with_cover(
+        dir: &std::path::Path,
+        cover: &[u8],
+        ext: &str,
+        media_type: &str,
+    ) -> (std::path::PathBuf, Vec<u8>) {
+        let html = format!(
+            r#"<html><head><title>T</title></head><body><h1>Ch</h1><p>Hi.</p><img src="cover.{ext}"/></body></html>"#
+        );
+        std::fs::write(dir.join("content.html"), html).unwrap();
+        std::fs::write(dir.join(format!("cover.{ext}")), cover).unwrap();
+
+        let opf = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<package version="2.0" xmlns="http://www.idpf.org/2007/opf">
+  <metadata>
+    <dc:title xmlns:dc="http://purl.org/dc/elements/1.1/">Test Book</dc:title>
+    <dc:language xmlns:dc="http://purl.org/dc/elements/1.1/">en</dc:language>
+    <dc:creator xmlns:dc="http://purl.org/dc/elements/1.1/">Alice Author</dc:creator>
+    <meta name="cover" content="cover-image"/>
+  </metadata>
+  <manifest>
+    <item id="content" href="content.html" media-type="application/xhtml+xml"/>
+    <item id="cover-image" href="cover.{ext}" media-type="{media_type}"/>
+  </manifest>
+  <spine>
+    <itemref idref="content"/>
+  </spine>
+</package>"#
+        );
+        let opf_path = dir.join("content.opf");
+        std::fs::write(&opf_path, opf).unwrap();
+
+        let out = dir.join("out.mobi");
+        crate::mobi::build_mobi(
+            &opf_path, &out, true, false, None, false, false, false, false, None, false, false,
+            false, false, false, false,
+        )
+        .expect("build with cover should succeed");
+        let data = std::fs::read(&out).unwrap();
+        (out, data)
+    }
+
+    /// The image record EXTH 201 points at.
+    fn cover_record(data: &[u8]) -> Vec<u8> {
+        let mut report = CheckReport::default();
+        let palmdb = parse_palmdb(data, &mut report).expect("valid PalmDB");
+        let rec0 = palmdb.record(data, 0).expect("record 0");
+        let section = parse_mobi_section(rec0, 0, &mut report).expect("valid MOBI section");
+        let first = first_image_record(&section, rec0).expect("first image record");
+        let payload = find_exth_string(&section.exth, 201).expect("EXTH 201");
+        assert_eq!(payload.len(), 4);
+        let offset = u32::from_be_bytes(payload.try_into().unwrap()) as usize;
+        palmdb
+            .record(data, first as usize + offset)
+            .expect("cover record")
+            .to_vec()
+    }
+
+    fn make_test_gif() -> Vec<u8> {
+        let img = image::RgbImage::from_fn(64, 80, |x, y| {
+            image::Rgb([(x * 3) as u8, (y * 3) as u8, 128])
+        });
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Gif)
+            .expect("encode test GIF");
+        buf
+    }
+
+    /// Run the checker on a fixture book and require a clean report.
+    fn assert_book_passes(out: &std::path::Path) {
+        let report = check_mobi_file(
+            out,
+            &ExpectedMetadata {
+                title: Some("Test Book"),
+                author: Some("Alice Author"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !report.has_errors(),
+            "the built cover must pass the check, got: {:?}",
+            report.p0_errors
+        );
+    }
+
+    fn cover_test_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kindling_mobi_check_{}_{}",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn gif_cover_record_is_accepted() {
+        let dir = cover_test_dir("gif_cover");
+        let (out, data) = build_book_with_cover(&dir, &make_test_gif(), "gif", "image/gif");
+        let cover = cover_record(&data);
+        assert!(
+            cover.starts_with(b"GIF87a") || cover.starts_with(b"GIF89a"),
+            "GIF cover should stay GIF, got {:02X?}",
+            &cover[..cover.len().min(8)]
+        );
+
+        assert_book_passes(&out);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalized_png_cover_record_is_accepted() {
+        let dir = cover_test_dir("normalized_png_cover");
+        let png = include_bytes!("../tests/fixtures/palette-cover.png");
+        let (out, data) = build_book_with_cover(&dir, png, "png", "image/png");
+        let cover = cover_record(&data);
+        assert!(
+            cover.starts_with(&[0xFF, 0xD8]),
+            "a PNG cover must be normalized to JPEG, got {:02X?}",
+            &cover[..cover.len().min(8)]
+        );
+
+        assert_book_passes(&out);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_png_cover_record_is_rejected() {
+        let png = include_bytes!("../tests/fixtures/palette-cover.png");
+        // Only the SOI matters here; the thumbnail dimension scan is
+        // JPEG-only and is skipped for non-comic books.
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xD9];
+        let thumb_offset = png.len() as u32;
+        let mut data = png.to_vec();
+        data.extend_from_slice(&jpeg);
+
+        let palmdb = PalmDb {
+            offsets: vec![0, thumb_offset],
+            num_records: 2,
+        };
+        let section = MobiSection {
+            record_idx: 0,
+            file_version: 8,
+            exth: vec![
+                (201, 0u32.to_be_bytes().to_vec()),
+                (202, 1u32.to_be_bytes().to_vec()),
+            ],
+            compression: 1,
+            text_record_count: 0,
+            kf8_boundary: None,
+        };
+        let mut report = CheckReport::default();
+        check_cover_image(&section, &palmdb, &data, Some(0), false, false, &mut report);
+
+        assert!(
+            report
+                .p0_errors
+                .iter()
+                .any(|e| e.contains("EXTH 201") && e.contains("JPEG or GIF")),
+            "a raw PNG cover must be rejected, got: {:?}",
+            report.p0_errors
+        );
+        // The other half of the split: a PNG thumbnail is still legal.
+        assert!(
+            !report.p0_errors.iter().any(|e| e.contains("EXTH 202")),
+            "a PNG thumbnail record must stay accepted, got: {:?}",
+            report.p0_errors
+        );
     }
 }

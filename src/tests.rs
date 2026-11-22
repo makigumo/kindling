@@ -554,6 +554,37 @@ mod tests {
     // =======================================================================
 
     #[test]
+    fn png_cover_records_are_stored_as_jpeg() {
+        // The fixture is an 8-bit indexed PNG with a tRNS chunk. A palette
+        // PNG cover made the device's back-cover page blank; an opaque RGB
+        // PNG was blank too, so every PNG cover has to be transcoded, not
+        // just the transparent ones.
+        let dir = TempDir::new("dict_png_cover");
+        let png = include_bytes!("../tests/fixtures/palette-cover.png");
+        let opf = create_dict_fixture_with_cover(dir.path(), &[("test", &[])], png);
+        let data = build_mobi_bytes(&opf, dir.path(), true, false, None);
+        let (_, _, offsets) = parse_palmdb(&data);
+        let rec0 = get_record(&data, &offsets, 0);
+        let exth = parse_exth_records(rec0);
+        let cover_off_bytes = exth
+            .get(&201)
+            .expect("dictionary should carry EXTH 201 for its cover")
+            .first()
+            .expect("EXTH 201 should have a value");
+        let cover_off = read_u32_be(cover_off_bytes, 0) as usize;
+        let first_img = read_u32_be(rec0, 108) as usize;
+        let cover = get_record(&data, &offsets, first_img + cover_off);
+
+        assert!(
+            cover.starts_with(&[0xFF, 0xD8]),
+            "PNG cover must be stored as JPEG, got {:02X?}",
+            &cover[..cover.len().min(8)]
+        );
+        let decoded = image::load_from_memory(cover).expect("cover record should decode as JPEG");
+        assert_eq!((decoded.width(), decoded.height()), (64, 80));
+    }
+
+    #[test]
     fn test_dict_orth_index_not_ffffffff() {
         let dir = TempDir::new("dict_orth");
         let opf = create_dict_fixture(
@@ -7656,6 +7687,12 @@ p { margin: 0.3em 0; }
         entries: &[(&str, &[&str])],
         image_data: &[u8],
     ) -> PathBuf {
+        let (cover_name, media_type) = if image_data.starts_with(b"\x89PNG\r\n\x1a\n") {
+            ("cover.png", "image/png")
+        } else {
+            ("cover.jpg", "image/jpeg")
+        };
+
         // Build HTML content with idx:entry markup and an img tag for the cover.
         // The img goes INSIDE the first entry: markup sitting outside every
         // <idx:entry> never reaches the text blob (issue #42), so a cover image
@@ -7664,7 +7701,7 @@ p { margin: 0.3em 0; }
         let mut html_body = String::new();
         for (hw, iforms) in entries {
             html_body.push_str(&format!(
-                "<idx:entry><img src=\"cover.jpg\"/><idx:orth value=\"{hw}\">{hw}</idx:orth>",
+                "<idx:entry><img src=\"{cover_name}\"/><idx:orth value=\"{hw}\">{hw}</idx:orth>",
                 hw = hw
             ));
             for iform in *iforms {
@@ -7684,9 +7721,10 @@ p { margin: 0.3em 0; }
             html_body
         );
         fs::write(dir.join("content.html"), &html).unwrap();
-        fs::write(dir.join("cover.jpg"), image_data).unwrap();
+        fs::write(dir.join(cover_name), image_data).unwrap();
 
-        let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+        let opf = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
 <package version="2.0" xmlns="http://www.idpf.org/2007/opf">
   <metadata>
     <dc:title xmlns:dc="http://purl.org/dc/elements/1.1/">Test Dict</dc:title>
@@ -7701,12 +7739,13 @@ p { margin: 0.3em 0; }
   </metadata>
   <manifest>
     <item id="content" href="content.html" media-type="application/xhtml+xml"/>
-    <item id="cover-image" href="cover.jpg" media-type="image/jpeg"/>
+    <item id="cover-image" href="{cover_name}" media-type="{media_type}"/>
   </manifest>
   <spine>
     <itemref idref="content"/>
   </spine>
-</package>"#;
+</package>"#
+        );
         let opf_path = dir.join("content.opf");
         fs::write(&opf_path, opf).unwrap();
         opf_path
