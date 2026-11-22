@@ -463,18 +463,6 @@ fn build_dictionary_mobi(
         text_content
     };
 
-    // Pad the text so every PalmDOC record (except the last) is exactly
-    // `RECORD_SIZE` bytes AND ends on a UTF-8 character boundary. Kindle
-    // firmware uses byte_offset / text_record_size to route popup
-    // lookups (so chunks must be exactly RECORD_SIZE), and the indexer
-    // rejects dictionaries with too many records that decode as invalid
-    // UTF-8 (so chunks must end at char boundaries). The only way to
-    // satisfy both is to insert space-byte padding wherever a 4096-byte
-    // boundary would otherwise straddle a multi-byte character. Padding
-    // is invisible in HTML rendering and harmless to find_entry_positions
-    // because we run that AFTER padding.
-    let text_content = pad_text_for_chunking(&text_content, RECORD_SIZE);
-
     // Find where each entry landed. This has to happen before the records
     // are cut, because the cross-reference patch below needs those offsets
     // and the records have to hold the patched bytes. Patching writes ten
@@ -496,6 +484,52 @@ fn build_dictionary_mobi(
         &pending_links,
         &front_matter_needles,
     );
+
+    // kindlegen resolves a cross-reference before it drops the source id the
+    // reference named. Do the same: assembly and `resolve_dictionary_links`
+    // above still see every source anchor, then the shipped text loses the
+    // ids. Dropping them here changes byte offsets, so entry positions and
+    // every filled-in `filepos` digit are translated to the new text in the
+    // same pass.
+    let text_content = String::from_utf8(text_content).expect("assembled dictionary text is UTF-8");
+    let (text_content, entry_positions) = match strip_source_ids(&text_content) {
+        Some(SourceIdStrip { text, edits }) => {
+            let map = source_id_offset_map(&edits);
+            let positions: Vec<(usize, usize)> = entry_positions
+                .iter()
+                .map(|&(start, len)| {
+                    let new_start = map(start);
+                    (new_start, map(start + len) - new_start)
+                })
+                .collect();
+            let mut bytes = text.into_bytes();
+            remap_filepos_digits(&mut bytes, &map);
+            (bytes, positions)
+        }
+        None => (text_content.into_bytes(), entry_positions),
+    };
+
+    // Pad after the ids are gone, so every record boundary is measured in the
+    // bytes that actually ship. The padding spaces move every later offset,
+    // and the entry positions and `filepos` values are translated with them.
+    //
+    // Kindle firmware uses byte_offset / text_record_size to route popup
+    // lookups (so chunks must be exactly RECORD_SIZE), and the indexer
+    // rejects dictionaries with too many records that decode as invalid
+    // UTF-8 (so chunks must end at char boundaries). The only way to satisfy
+    // both is to insert space-byte padding wherever a 4096-byte boundary
+    // would otherwise straddle a multi-byte character.
+    let (mut text_content, pad_insertions) =
+        pad_text_for_chunking_with_insertions(&text_content, RECORD_SIZE);
+    let pad_map = padding_offset_map(&pad_insertions);
+    remap_filepos_digits(&mut text_content, &pad_map);
+    let entry_positions: Vec<(usize, usize)> = entry_positions
+        .iter()
+        .map(|&(start, len)| {
+            let new_start = pad_map(start);
+            (new_start, pad_map(start + len) - new_start)
+        })
+        .collect();
 
     let kf7_ncx_entries =
         build_dictionary_ncx_entries(&dictionary_nav_points, &text_content, &ncx_owners);
@@ -4217,7 +4251,7 @@ fn build_text_content_by_letter(
     // lost the class and shipped as a flat `<p>`.
     for section in &mut front_matter_sections {
         let inlined = crate::dict_css::apply(section, &compiled_css.effects);
-        *section = strip_idx_markup(&inlined);
+        *section = strip_idx_markup_preserving_ids(&inlined);
     }
     // Cross-references are rewritten here, per entry, and deliberately before
     // the needles below are cut: replacing an href changes the entry's byte
@@ -4231,7 +4265,7 @@ fn build_text_content_by_letter(
         .enumerate()
         .map(|(i, entry)| {
             let inlined = crate::dict_css::apply(&entry.html_content, &compiled_css.effects);
-            let stripped = strip_idx_markup(&inlined);
+            let stripped = strip_idx_markup_preserving_ids(&inlined);
             let file = entry_files.get(i).copied().unwrap_or(0);
             let doc_href = doc_hrefs.get(file).map(|s| s.as_str()).unwrap_or("");
             replace_hrefs_with_filepos(&stripped, doc_href, file, &documents)
@@ -4251,11 +4285,11 @@ fn build_text_content_by_letter(
     // breaks, and those are what separate the entries in a PyGlossary build.
     let mut stripped_gaps: Vec<String> = entry_gaps
         .par_iter()
-        .map(|gap| trim_leading_separators(&strip_idx_markup(gap)))
+        .map(|gap| trim_leading_separators(&strip_idx_markup_preserving_ids(gap)))
         .collect();
     let mut stripped_tails: Vec<String> = tail_gaps
         .par_iter()
-        .map(|gap| trim_leading_separators(&strip_idx_markup(gap)))
+        .map(|gap| trim_leading_separators(&strip_idx_markup_preserving_ids(gap)))
         .collect();
 
     let ncx_owners = insert_dictionary_ncx_markers(
@@ -4926,6 +4960,18 @@ fn convert_list_markers(html: &str) -> String {
 /// attributes off, so a compiler test that stopped at `apply` would be reading
 /// a shape no reader ever sees.
 pub(crate) fn strip_idx_markup(html: &str) -> String {
+    strip_idx_markup_impl(html, true)
+}
+
+/// The dictionary assembler keeps source ids until after cross-references have
+/// been resolved, then strips them from the finished text. kindlegen resolves
+/// links before it drops an id, so a source anchor can still be a link target
+/// even though it is absent from the shipped markup.
+fn strip_idx_markup_preserving_ids(html: &str) -> String {
+    strip_idx_markup_impl(html, false)
+}
+
+fn strip_idx_markup_impl(html: &str, drop_source_ids: bool) -> String {
     use std::sync::OnceLock;
     // kindlegen drops a <script> element, content and all, from a
     // dictionary's text (checked on a PyGlossary dictionary). Kept, its code
@@ -5147,6 +5193,26 @@ pub(crate) fn strip_idx_markup(html: &str) -> String {
     // Collapse whitespace
     result = std::borrow::Cow::Owned(ws.replace_all(&result, " ").to_string());
 
+    // Strip source ids, as kindlegen does, after the class/style pass and
+    // the whitespace collapse. An id is kept only on the elements kindlegen
+    // keeps it on: form controls and elements carrying href, onclick or
+    // title. Every other id is dropped, with the whitespace that preceded it
+    // left as one space (kindlegen's own spacing: `<span id="a">` becomes
+    // `<span >`). Running after the class strip is deliberate: the Wadoku
+    // source writes `<div class="subheadword" id="N">`, and the class pass
+    // removes the class and its leading space, leaving the id's space to
+    // become the one before `>` that a kindlegen build has.
+    if drop_source_ids
+        && (result.contains("id")
+            || result.contains("ID")
+            || result.contains("Id")
+            || result.contains("iD"))
+    {
+        if let Some(stripped) = strip_source_ids(&result) {
+            result = std::borrow::Cow::Owned(stripped.text);
+        }
+    }
+
     // Clean up spaces around HTML tags, keeping the ones the reader shows
     result = std::borrow::Cow::Owned(keep_inline_spaces_between_tags(&result));
 
@@ -5178,6 +5244,347 @@ pub(crate) fn strip_idx_markup(html: &str) -> String {
     }
 
     result.trim().to_string()
+}
+
+/// Remove the source `id` attributes kindlegen removes, leaving one space
+/// where each attribute stood.
+///
+/// kindlegen keeps `id` only on `form`, `input` and `select`, or when the
+/// element carrying it also has `href`, `onclick` or `title` (verified
+/// against the validator at `0x1001CAEB0` and with kindlegen probes).
+/// Everything else loses the attribute but keeps its leading whitespace, so
+/// the surrounding tag shape does not change beyond the dropped token.
+///
+/// Only opening tags are read. A `>` inside a quoted value does not end the
+/// tag, and an `id` inside another attribute's value is not an attribute.
+fn strip_source_ids(html: &str) -> Option<SourceIdStrip> {
+    let bytes = html.as_bytes();
+    let mut out: Option<String> = None;
+    let mut edits: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut copied = 0usize;
+    let mut at = 0usize;
+
+    while at < bytes.len() {
+        if bytes[at] != b'<' {
+            at += 1;
+            continue;
+        }
+        let mut cursor = at + 1;
+        if cursor >= bytes.len()
+            || matches!(
+                bytes[cursor],
+                b'/' | b'!' | b'?' | b' ' | b'\t' | b'\n' | b'\r'
+            )
+        {
+            at += 1;
+            continue;
+        }
+        let name_start = cursor;
+        while cursor < bytes.len()
+            && (bytes[cursor].is_ascii_alphanumeric()
+                || matches!(bytes[cursor], b':' | b'-' | b'_'))
+        {
+            cursor += 1;
+        }
+        if cursor == name_start {
+            at += 1;
+            continue;
+        }
+        let name = &html[name_start..cursor];
+
+        // Find the closing `>`, ignoring one inside a quoted attribute value.
+        let mut end = cursor;
+        let mut quote = 0u8;
+        while end < bytes.len() {
+            let byte = bytes[end];
+            if quote != 0 {
+                if byte == quote {
+                    quote = 0;
+                }
+            } else if byte == b'"' || byte == b'\'' {
+                quote = byte;
+            } else if byte == b'>' {
+                break;
+            }
+            end += 1;
+        }
+        if end >= bytes.len() {
+            break;
+        }
+
+        let tag = &html[at..end];
+        if let Some(edit) = strip_ids_from_open_tag(tag, name) {
+            let out = out.get_or_insert_with(|| String::with_capacity(html.len()));
+            match edit {
+                IdTagEdit::Rewrite(stripped, tag_edits) => {
+                    out.push_str(&html[copied..at]);
+                    let tag_at = out.len();
+                    out.push_str(&stripped);
+                    edits.extend(
+                        tag_edits
+                            .into_iter()
+                            .map(|(start, end)| (at + start, at + end, 1, tag_at)),
+                    );
+                    copied = end;
+                }
+                IdTagEdit::RemoveEmptyAnchor => {
+                    // kindlegen drops the whole element for a self-closing
+                    // `<a id="…"/>`; the id was its only attribute. A gap on
+                    // both sides should not become two, but a gap on only one
+                    // side is that side's word separator and has to stay.
+                    let next = end + 1;
+                    let space_before = at > copied && bytes[at - 1] == b' ';
+                    let space_after = bytes.get(next) == Some(&b' ');
+                    // A page break is a block boundary, and kindlegen leaves
+                    // no whitespace on either side of it. Everywhere else a
+                    // gap on both sides becomes one space, while a gap on only
+                    // one side is that side's word separator and must stay.
+                    // The anchor itself is empty, so a link that named it lands
+                    // on the first content after any surviving space.
+                    let pagebreak_boundary = before_pagebreak(&html[..at]);
+                    let start = if pagebreak_boundary {
+                        at - usize::from(space_before)
+                    } else if space_before && space_after {
+                        at - 1
+                    } else {
+                        at
+                    };
+                    let finish = if pagebreak_boundary {
+                        next + usize::from(space_after)
+                    } else {
+                        next
+                    };
+                    out.push_str(&html[copied..start]);
+                    let inside_output = out.len() + usize::from(space_after && !pagebreak_boundary);
+                    edits.push((start, finish, 0, inside_output));
+                    copied = finish;
+                }
+            }
+        }
+        at = end + 1;
+    }
+
+    let mut out = out?;
+    out.push_str(&html[copied..]);
+    Some(SourceIdStrip { text: out, edits })
+}
+
+/// Whether the text immediately before an opening tag ends at a page break,
+/// seeing through a generated NCX anchor sitting on that boundary.
+fn before_pagebreak(prefix: &str) -> bool {
+    let mut before = prefix.trim_end();
+    if let Some(head) = before.strip_suffix("</a>")
+        && let Some(marker) = head.rfind(r#"<a id="_kindling_ncx_"#)
+    {
+        before = head[..marker].trim_end();
+    }
+    before.ends_with("<mbp:pagebreak/>")
+}
+
+/// A stripped text and the source ranges whose removal produced it.
+struct SourceIdStrip {
+    text: String,
+    /// Half-open byte ranges in the input that were replaced in `text`, in
+    /// input order: `(start, end, replacement length, inside output offset)`.
+    /// The inside offset is where a link naming the removed bytes lands: the
+    /// element start for an `id`, or the position after an empty anchor.
+    edits: Vec<(usize, usize, usize, usize)>,
+}
+
+/// Translate a byte offset in text that still carried source ids to the same
+/// place in [`SourceIdStrip::text`].
+///
+/// Most offsets are element starts or entry boundaries. A cross-reference to
+/// a front-matter fragment can name the `id=` attribute itself, so an offset
+/// inside a dropped attribute maps to the start of its element instead of the
+/// space that replaced the attribute.
+fn source_id_offset_map(edits: &[(usize, usize, usize, usize)]) -> impl Fn(usize) -> usize + '_ {
+    move |old: usize| {
+        let mut removed = 0usize;
+        for &(start, end, replacement_len, inside_output) in edits {
+            if old < start {
+                break;
+            }
+            if old < end {
+                return inside_output;
+            }
+            removed += (end - start).saturating_sub(replacement_len);
+        }
+        old - removed
+    }
+}
+
+/// Translate an offset in the unpadded text to the padded text. `insertions`
+/// holds `(old offset, spaces inserted there)` pairs in text order. An offset
+/// exactly at an insertion point names the content after the padding, which
+/// is where an entry or anchor at that boundary belongs.
+fn padding_offset_map(insertions: &[(usize, usize)]) -> impl Fn(usize) -> usize + '_ {
+    move |old: usize| {
+        let mut added = 0usize;
+        for &(at, count) in insertions {
+            if old < at {
+                break;
+            }
+            added += count;
+        }
+        old + added
+    }
+}
+
+/// Rewrite every filled-in `filepos` digit after source ids have been
+/// removed. Placeholders still holding `X` are left alone; they were never
+/// resolved and have no offset to translate.
+fn remap_filepos_digits(text: &mut [u8], map: &impl Fn(usize) -> usize) {
+    const NEEDLE: &[u8] = b"filepos=";
+    let mut at = 0usize;
+    while let Some(rel) = find_bytes(&text[at..], NEEDLE) {
+        let digits = at + rel + NEEDLE.len();
+        if digits + FILEPOS_DIGITS > text.len() {
+            break;
+        }
+        let field = &text[digits..digits + FILEPOS_DIGITS];
+        if let Some(value) = std::str::from_utf8(field)
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            let replacement = format!("{:0width$}", map(value), width = FILEPOS_DIGITS);
+            text[digits..digits + FILEPOS_DIGITS].copy_from_slice(replacement.as_bytes());
+        }
+        at = digits + FILEPOS_DIGITS;
+    }
+}
+
+/// Rewrite one opening tag, dropping its `id` unless kindlegen keeps it.
+///
+/// `tag` includes the opening `<` and excludes `>`; `name` is the tag name
+/// already read from it. Attribute scanning skips whitespace and quoted
+/// values, so `data-id` and a `title="id=x"` are not mistaken for an id.
+enum IdTagEdit {
+    Rewrite(String, Vec<(usize, usize)>),
+    RemoveEmptyAnchor,
+}
+
+fn strip_ids_from_open_tag(tag: &str, name: &str) -> Option<IdTagEdit> {
+    let bytes = tag.as_bytes();
+    let mut at = 1 + name.len();
+    // (attribute name start, attribute name end, leading whitespace start,
+    // token end)
+    let mut attrs: Vec<(usize, usize, usize, usize)> = Vec::new();
+
+    while at < bytes.len() {
+        let ws_start = at;
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if at >= bytes.len() || bytes[at] == b'/' {
+            break;
+        }
+        let attr_start = at;
+        while at < bytes.len()
+            && !bytes[at].is_ascii_whitespace()
+            && !matches!(bytes[at], b'=' | b'/' | b'>')
+        {
+            at += 1;
+        }
+        if at == attr_start {
+            at += 1;
+            continue;
+        }
+        let attr_end = at;
+        let mut after = at;
+        while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+            after += 1;
+        }
+        let token_end = if bytes.get(after) == Some(&b'=') {
+            after += 1;
+            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                after += 1;
+            }
+            if let Some(&quote) = bytes.get(after) {
+                if quote == b'"' || quote == b'\'' {
+                    after += 1;
+                    while after < bytes.len() && bytes[after] != quote {
+                        after += 1;
+                    }
+                    if after < bytes.len() {
+                        after += 1;
+                    }
+                } else {
+                    while after < bytes.len()
+                        && !bytes[after].is_ascii_whitespace()
+                        && bytes[after] != b'/'
+                    {
+                        after += 1;
+                    }
+                }
+            }
+            after
+        } else {
+            // No value: the whitespace after the name belongs to the next
+            // attribute, not to this token.
+            attr_end
+        };
+        at = token_end;
+        attrs.push((attr_start, attr_end, ws_start, token_end));
+    }
+
+    let keep = matches!(
+        name.to_ascii_lowercase().as_str(),
+        "form" | "input" | "select"
+    ) || attrs.iter().any(|&(start, end, _, _)| {
+        let attr = &tag[start..end];
+        attr.eq_ignore_ascii_case("href")
+            || attr.eq_ignore_ascii_case("onclick")
+            || attr.eq_ignore_ascii_case("title")
+    });
+    if keep {
+        return None;
+    }
+
+    let ids: Vec<(usize, usize)> = attrs
+        .iter()
+        .filter_map(|&(start, end, ws_start, token_end)| {
+            tag[start..end]
+                .eq_ignore_ascii_case("id")
+                .then_some((ws_start, token_end))
+        })
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
+
+    // The dictionary NCX markers are kindling's own anchors, written after
+    // source-id handling and needed by the NCX pass. They are not source ids.
+    if ids
+        .iter()
+        .any(|&(start, end)| tag[start..end].contains("_kindling_ncx_"))
+    {
+        return None;
+    }
+
+    // A self-closing anchor carrying nothing but an id is the Wadoku source's
+    // entry marker. kindlegen removes the element with the id, not just the
+    // attribute; leaving `<a />` behind would add one empty anchor per entry.
+    if name.eq_ignore_ascii_case("a")
+        && tag[1 + name.len()..].trim_end().ends_with('/')
+        && attrs
+            .iter()
+            .all(|&(start, end, _, _)| tag[start..end].eq_ignore_ascii_case("id"))
+    {
+        return Some(IdTagEdit::RemoveEmptyAnchor);
+    }
+
+    let mut out = String::with_capacity(tag.len());
+    let mut edits = Vec::with_capacity(ids.len());
+    let mut last = 0usize;
+    for (ws_start, token_end) in ids {
+        out.push_str(&tag[last..ws_start]);
+        out.push(' ');
+        edits.push((ws_start, token_end));
+        last = token_end;
+    }
+    out.push_str(&tag[last..]);
+    Some(IdTagEdit::Rewrite(out, edits))
 }
 
 /// Elements that sit in the text flow. A space between two of them is the
@@ -5536,8 +5943,19 @@ fn incomplete_utf8_tail_bytes(chunk: &[u8]) -> usize {
 /// to UTF-8 boundaries shrinks records below `text_record_size` and
 /// breaks routing; padding to `text_record_size` between elements keeps
 /// records both uniform-sized AND individually UTF-8/HTML-clean.
+#[cfg(test)]
 fn pad_text_for_chunking(text: &[u8], chunk_size: usize) -> Vec<u8> {
+    pad_text_for_chunking_with_insertions(text, chunk_size).0
+}
+
+/// [`pad_text_for_chunking`], also reporting where padding spaces were
+/// inserted so offsets from the unpadded text can be translated.
+fn pad_text_for_chunking_with_insertions(
+    text: &[u8],
+    chunk_size: usize,
+) -> (Vec<u8>, Vec<(usize, usize)>) {
     let mut padded: Vec<u8> = Vec::with_capacity(text.len() + 8 * (text.len() / chunk_size + 1));
+    let mut insertions: Vec<(usize, usize)> = Vec::new();
     let mut src = 0usize;
     while src < text.len() {
         let remaining_in_chunk = chunk_size - (padded.len() % chunk_size);
@@ -5600,9 +6018,12 @@ fn pad_text_for_chunking(text: &[u8], chunk_size: usize) -> Vec<u8> {
         src += safe_n;
         // Pad with spaces to the chunk boundary.
         let pad_count = remaining_in_chunk - safe_n;
+        if pad_count > 0 {
+            insertions.push((src, pad_count));
+        }
         padded.extend(std::iter::repeat_n(b' ', pad_count));
     }
-    padded
+    (padded, insertions)
 }
 
 /// Split `text_bytes` into consecutive ranges of exactly `chunk_size` bytes
@@ -6068,9 +6489,141 @@ mod record_split_tests {
         );
         assert!(!out.contains("<!--"), "{out}");
         assert!(!out.contains("-->"), "{out}");
-        // The anchor and the text it marks both survive; only the marker goes.
-        assert!(out.contains("id=\"42\""), "{out}");
+        // The id is source markup too: kindlegen drops it and leaves the
+        // space that preceded it. The text it marked survives.
+        assert!(!out.contains("id=\"42\""), "{out}");
+        assert!(out.contains("<div >kanji | gloss</div>"), "{out}");
         assert!(out.contains("kanji | gloss"), "{out}");
+    }
+
+    /// kindlegen keeps `id` only on a form control, or on an element that
+    /// also carries `href`, `onclick` or `title`. Every other source id is
+    /// dropped, and the one space that preceded it stays where it was.
+    #[test]
+    fn source_ids_are_stripped_as_kindlegen_does() {
+        let out = strip_idx_markup(concat!(
+            "<idx:entry><idx:orth value=\"x\">x</idx:orth>",
+            "<span id=\"a\">plain</span>",
+            "<span class=\"c\" id=\"b\">classed</span>",
+            "<span data-id=\"i\" id=\"j\">data</span>",
+            "<span id=\"k\" title=\"tip\">titled</span>",
+            "<a id=\"l\" href=\"#x\">linked</a>",
+            "<a id=\"m\" onclick=\"go()\">clicked</a>",
+            "<a id=\"q\"/>",
+            "<form id=\"n\"></form><input id=\"o\"/><select id=\"p\"></select>",
+            "</idx:entry>",
+        ));
+
+        assert!(out.contains("<span >plain</span>"), "{out}");
+        assert!(out.contains("<span >classed</span>"), "{out}");
+        assert!(out.contains("<span data-id=\"i\" >data</span>"), "{out}");
+        assert!(!out.contains("id=\"a\""), "{out}");
+        assert!(!out.contains("id=\"b\""), "{out}");
+        assert!(!out.contains("id=\"j\""), "{out}");
+        assert!(!out.contains("id=\"q\"") && !out.contains("<a />"), "{out}");
+        assert!(out.contains("id=\"k\""), "{out}");
+        assert!(out.contains("id=\"l\""), "{out}");
+        assert!(out.contains("id=\"m\""), "{out}");
+        assert!(out.contains("id=\"n\""), "{out}");
+        assert!(out.contains("id=\"o\""), "{out}");
+        assert!(out.contains("id=\"p\""), "{out}");
+    }
+
+    /// Attribute names are case-insensitive, values may be single-quoted or
+    /// unquoted, and whitespace may sit around the `=`. All of them are the
+    /// same id to kindlegen, and all of them go.
+    #[test]
+    fn source_id_spelling_does_not_hide_it_from_the_strip() {
+        let out = strip_idx_markup(
+            "<idx:entry><idx:orth value=\"x\">x</idx:orth>\
+             <span ID='a'>single</span>\
+             <span id = b>spaced</span>\
+             <span id=\"c\" lang=\"ja\">followed</span>\
+             <span lang=\"ja\" id=\"d\">preceded</span>\
+             </idx:entry>",
+        );
+        assert!(out.contains("<span >single</span>"), "{out}");
+        assert!(out.contains("<span >spaced</span>"), "{out}");
+        assert!(out.contains("<span  lang=\"ja\">followed</span>"), "{out}");
+        assert!(out.contains("<span lang=\"ja\" >preceded</span>"), "{out}");
+    }
+
+    /// A cross-reference can name an id attribute rather than the element
+    /// itself. Once the attribute is gone, that offset has to become the
+    /// element start, not the space the attribute left behind: a reader sent
+    /// into the middle of a tag renders the rest of it as text.
+    #[test]
+    fn an_id_target_maps_to_its_element_after_the_id_goes() {
+        let html = r#"<h3 id="toc_entry_あ">あ</h3><p>tail</p>"#;
+        let strip = strip_source_ids(html).expect("the id is removed");
+        let map = source_id_offset_map(&strip.edits);
+        let element = html.find("<h3").unwrap();
+        let attribute = html.find("id=").unwrap();
+        let mapped_element = strip.text.find("<h3").unwrap();
+
+        assert_eq!(map(element), mapped_element);
+        assert_eq!(map(attribute), mapped_element);
+        assert_eq!(map(html.len()), strip.text.len());
+    }
+
+    /// A self-closing `<a id="…"/>` is the source's entry marker, and
+    /// kindlegen drops the element with the id. One gap remains between the
+    /// words on either side; a marker at an ordinary block start keeps its
+    /// following space, while a page break takes both gaps. Both shapes are
+    /// what kindlegen's own probe output has.
+    #[test]
+    fn an_empty_self_closing_anchor_goes_with_its_id() {
+        let out = strip_idx_markup(
+            "<idx:entry><idx:orth value=\"x\">x</idx:orth>left <a id=\"a\"/> right</idx:entry>",
+        );
+        assert!(out.contains("left right"), "{out}");
+        assert!(!out.contains("<a"), "{out}");
+
+        let out = strip_idx_markup("<idx:entry><a id=\"b\"/> first</idx:entry>");
+        assert!(out.starts_with("first"), "{out}");
+        assert!(!out.contains("<a"), "{out}");
+
+        let html = r#"<p>before <a id="c"/> after</p>"#;
+        let strip = strip_source_ids(html).expect("the anchor goes");
+        assert_eq!(strip.text, "<p>before after</p>");
+        let map = source_id_offset_map(&strip.edits);
+        assert_eq!(
+            map(html.find("<a").unwrap()),
+            strip.text.find("after").unwrap()
+        );
+
+        // After an <hr/> kindlegen keeps the one space that separated the
+        // source marker from the headword, and a link lands past it.
+        let html = r#"<hr/><a id="_kindling_ncx_1"></a><a id="src"/> <b>x</b>"#;
+        let strip = strip_source_ids(html).expect("the source anchor goes");
+        assert_eq!(strip.text, r#"<hr/><a id="_kindling_ncx_1"></a> <b>x</b>"#);
+        let map = source_id_offset_map(&strip.edits);
+        assert_eq!(
+            map(html.find("<a id=\"src\"").unwrap()),
+            strip.text.find("<b>").unwrap()
+        );
+
+        // A page break is a block boundary: kindlegen leaves no space on
+        // either side, including the anchor's own gap.
+        let html = r#"<mbp:pagebreak/> <a id="src"/> <b>x</b>"#;
+        let strip = strip_source_ids(html).expect("the source anchor goes");
+        assert_eq!(strip.text, r#"<mbp:pagebreak/><b>x</b>"#);
+        assert_eq!(
+            source_id_offset_map(&strip.edits)(html.find("<a id=\"src\"").unwrap()),
+            strip.text.find("<b>").unwrap()
+        );
+
+        let html = r#"<mbp:pagebreak/><a id="_kindling_ncx_1"></a><a id="src"/> <b>x</b>"#;
+        let strip = strip_source_ids(html).expect("the source anchor goes");
+        assert_eq!(
+            strip.text,
+            r#"<mbp:pagebreak/><a id="_kindling_ncx_1"></a><b>x</b>"#
+        );
+        let map = source_id_offset_map(&strip.edits);
+        assert_eq!(
+            map(html.find("<a id=\"src\"").unwrap()),
+            strip.text.find("<b>").unwrap()
+        );
     }
 
     /// A comment spans several lines in this source, so the pattern has to be

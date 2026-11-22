@@ -3027,14 +3027,14 @@ v { margin-left: 0.4em; }",
         // declaration list does.
         assert_eq!(
             shipped(r#"<span id="k" style='color:blue'>x</span>"#, &e),
-            r#"<span id="k"><font color="blue">x</font></span>"#
+            r#"<span ><font color="blue">x</font></span>"#
         );
         assert_eq!(
             shipped(
                 r#"<span id="k" style="  Color : red ; font-style: italic ; ">x</span>"#,
                 &e
             ),
-            r#"<span id="k"><font color="red"><i>x</i></font></span>"#
+            r#"<span ><font color="red"><i>x</i></font></span>"#
         );
         // An unrelated attribute whose value mentions `style` is not one.
         assert_eq!(
