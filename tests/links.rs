@@ -1015,6 +1015,34 @@ fn a_link_anchor_keeps_its_source_id_after_href_becomes_filepos() {
     assert!(tag.contains("filepos="), "link was not resolved: {tag:?}");
 }
 
+/// The placeholder is still ten `X`s when a link has no destination. It is
+/// the same shape the final strip sees for a resolved link, and kindlegen
+/// keeps the source id in both cases.
+#[test]
+fn an_unresolved_link_keeps_its_source_id() {
+    let blob = dict_blob("xref_unresolved_id");
+    assert!(
+        blob.contains("<a id=\"ref-dead\"") && blob.contains("filepos=XXXXXXXXXX"),
+        "unresolved link lost its id or placeholder:\n{blob}"
+    );
+}
+
+/// A literal `filepos` in the source is not evidence of an href. kindlegen
+/// drops the id and leaves the attribute; treating the attribute as href
+/// evidence would keep an id kindlegen does not.
+#[test]
+fn a_literal_filepos_does_not_keep_a_source_id() {
+    let blob = dict_blob("xref_literal_filepos");
+    assert!(
+        !blob.contains("id=\"ref-literal\""),
+        "a source filepos must not keep an id:\n{blob}"
+    );
+    assert!(
+        blob.contains("filepos=\"0000000001\""),
+        "the literal filepos should still ship:\n{blob}"
+    );
+}
+
 /// Every internal link is rewritten: a MOBI6 reader ignores href entirely,
 /// so one left behind is dead however well-formed it looks.
 #[test]

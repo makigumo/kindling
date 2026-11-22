@@ -14,3 +14,9 @@ its anchor as `id="hw_<headword>"` on the `<idx:entry>` element, which the
 MOBI text strip removes, so nothing in the merged blob carries that name and
 the fragment has to fall back to the entry's own start offset. `#hw_nosuch`
 in file 2 names a headword the dictionary does not have and must stay inert.
+
+File 1's zeta link also carries `id="ref-zeta"`; its href is rewritten to
+filepos, and the id must survive because kindlegen decided to keep it before
+resolution. File 2's dead link carries `id="ref-dead"` and must keep it even
+while the placeholder stays unresolved. The literal `filepos` anchor in file 2
+has no href and must lose its id, as kindlegen does.

@@ -3233,7 +3233,7 @@ fn build_text_content(
         };
 
         let doc_href = doc_hrefs.get(index).map(|s| s.as_str()).unwrap_or("");
-        let (body, pending) = replace_hrefs_with_filepos(&body, doc_href, index, &documents);
+        let (body, pending) = replace_hrefs_with_filepos(&body, doc_href, index, &documents, false);
         body_anchors.push(links::scan_anchors(&body));
         body_links.push(pending);
         body_contents.push(body);
@@ -3358,11 +3358,15 @@ fn build_text_content(
 ///
 /// The placeholder starts out as `XXXXXXXXXX`, so a link nothing ever
 /// resolves is already correct and only the resolvable ones get patched.
+/// When `mark_kept_ids` is set, the marker tells the final source-id strip
+/// that this `filepos` came from a source `href`; a literal source `filepos`
+/// is not evidence that kindlegen keeps the id.
 fn replace_hrefs_with_filepos(
     body: &str,
     doc_href: &str,
     self_index: usize,
     documents: &std::collections::HashMap<String, usize>,
+    mark_kept_ids: bool,
 ) -> (String, Vec<PendingFilepos>) {
     let hrefs = links::scan_hrefs(body);
     if hrefs.is_empty() {
@@ -3392,6 +3396,10 @@ fn replace_hrefs_with_filepos(
             },
         });
         out.push_str(&"X".repeat(FILEPOS_DIGITS));
+        if mark_kept_ids {
+            out.push(' ');
+            out.push_str(KEEP_ID_MARKER);
+        }
         cursor = href.end;
     }
     out.push_str(&body[cursor..]);
@@ -4220,7 +4228,7 @@ fn build_text_content_by_letter(
             let body = head_in_body_re.replace_all(&body, "").into_owned();
             let doc_href = doc_hrefs.get(file_index).map(|s| s.as_str()).unwrap_or("");
             let (body, pending) =
-                replace_hrefs_with_filepos(&body, doc_href, file_index, &documents);
+                replace_hrefs_with_filepos(&body, doc_href, file_index, &documents, true);
             front_matter_links.extend(pending);
             front_matter_sections.push(body);
             front_matter_files.push(file_index);
@@ -4268,7 +4276,7 @@ fn build_text_content_by_letter(
             let stripped = strip_idx_markup_preserving_ids(&inlined);
             let file = entry_files.get(i).copied().unwrap_or(0);
             let doc_href = doc_hrefs.get(file).map(|s| s.as_str()).unwrap_or("");
-            replace_hrefs_with_filepos(&stripped, doc_href, file, &documents)
+            replace_hrefs_with_filepos(&stripped, doc_href, file, &documents, true)
         })
         .collect();
     let mut entry_links: Vec<PendingFilepos> = Vec::new();
@@ -5195,9 +5203,11 @@ fn strip_idx_markup_impl(html: &str, drop_source_ids: bool) -> String {
 
     // Strip source ids, as kindlegen does, after the class/style pass and
     // the whitespace collapse. An id is kept only on the elements kindlegen
-    // keeps it on: form controls and elements carrying href (or the filepos
-    // that href became), onclick or title. Every other id is dropped, with
-    // the whitespace that preceded it
+    // keeps it on: form controls and elements carrying href, onclick or
+    // title. A resolved source href has already become filepos, so the
+    // rewrite marks that tag and the marker below preserves the id; a literal
+    // source filepos gets no marker and is not by itself evidence. Every
+    // other id is dropped, with the whitespace that preceded it
     // left as one space (kindlegen's own spacing: `<span id="a">` becomes
     // `<span >`). Running after the class strip is deliberate: the Wadoku
     // source writes `<div class="subheadword" id="N">`, and the class pass
@@ -5253,8 +5263,10 @@ fn strip_idx_markup_impl(html: &str, drop_source_ids: bool) -> String {
 /// kindlegen keeps `id` only on `form`, `input` and `select`, or when the
 /// element carrying it also has `href`, `onclick` or `title` (verified
 /// against the validator at `0x1001CAEB0` and with kindlegen probes).
-/// `filepos` counts as `href`: the assembler resolves a source href before
-/// this final pass, and the id kindlegen kept must survive that rewrite.
+/// The assembler resolves a source href before this final pass and writes
+/// [`KEEP_ID_MARKER`] at that point, so the id kindlegen kept survives the
+/// rewrite. A literal source `filepos` does not carry the marker and is not
+/// treated as href evidence.
 /// Everything else loses the attribute but keeps its leading whitespace, so
 /// the surrounding tag shape does not change beyond the dropped token.
 ///
@@ -5328,6 +5340,13 @@ fn strip_source_ids(html: &str) -> Option<SourceIdStrip> {
                             .into_iter()
                             .map(|(start, end)| (at + start, at + end, 1, tag_at)),
                     );
+                    copied = end;
+                }
+                IdTagEdit::RemoveMarker(stripped, (marker_start, marker_end)) => {
+                    out.push_str(&html[copied..at]);
+                    let tag_at = out.len();
+                    out.push_str(&stripped);
+                    edits.push((at + marker_start, at + marker_end, 0, tag_at + marker_start));
                     copied = end;
                 }
                 IdTagEdit::RemoveEmptyAnchor => {
@@ -5465,7 +5484,13 @@ fn remap_filepos_digits(text: &mut [u8], map: &impl Fn(usize) -> usize) {
 enum IdTagEdit {
     Rewrite(String, Vec<(usize, usize)>),
     RemoveEmptyAnchor,
+    RemoveMarker(String, (usize, usize)),
 }
+
+/// Private marker written when a source `href` becomes `filepos`. The final
+/// strip removes it and keeps the ids on the tag; a literal source `filepos`
+/// has no marker, so it does not become href evidence.
+const KEEP_ID_MARKER: &str = "data-kindling-keep-id";
 
 fn strip_ids_from_open_tag(tag: &str, name: &str) -> Option<IdTagEdit> {
     let bytes = tag.as_bytes();
@@ -5531,19 +5556,27 @@ fn strip_ids_from_open_tag(tag: &str, name: &str) -> Option<IdTagEdit> {
         attrs.push((attr_start, attr_end, ws_start, token_end));
     }
 
+    let keep_marker = attrs
+        .iter()
+        .find(|&&(start, end, _, _)| tag[start..end].eq_ignore_ascii_case(KEEP_ID_MARKER));
     let keep = matches!(
         name.to_ascii_lowercase().as_str(),
         "form" | "input" | "select"
     ) || attrs.iter().any(|&(start, end, _, _)| {
         let attr = &tag[start..end];
         attr.eq_ignore_ascii_case("href")
-            // Resolution replaces a source href with the same-width filepos
-            // before the final strip; the generated attribute is the same
-            // evidence that kindlegen used when it decided to keep the id.
-            || attr.eq_ignore_ascii_case("filepos")
             || attr.eq_ignore_ascii_case("onclick")
             || attr.eq_ignore_ascii_case("title")
     });
+    if let Some(&(_, _, marker_start, marker_end)) = keep_marker {
+        let mut stripped = String::with_capacity(tag.len() - (marker_end - marker_start));
+        stripped.push_str(&tag[..marker_start]);
+        stripped.push_str(&tag[marker_end..]);
+        return Some(IdTagEdit::RemoveMarker(
+            stripped,
+            (marker_start, marker_end),
+        ));
+    }
     if keep {
         return None;
     }
