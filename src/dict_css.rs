@@ -30,6 +30,7 @@
 //! | `margin-top` (and `margin`) | `height="…"` on the element itself |
 //! | `margin-bottom` (and `margin`) | a `<div height="…"></div>` after the element |
 //! | `text-align` | `align="…"` on the element itself, only on `p`, `div`, `td`, `tr`, `blockquote` and `h1`–`h6` |
+//! | `text-indent` | `width="…"` on the element itself, negatives and zeros included |
 //! | `display: none` | the element and its contents are removed |
 //!
 //! Each mapping is one kindlegen was measured to make, nesting order included:
@@ -150,7 +151,9 @@ pub(crate) struct Effect {
     /// A top margin, as the value of the element's own `height` attribute.
     pub height: Option<String>,
     /// `text-indent`, as the value of the element's own `width` attribute.
-    /// kindlegen compiles the TOC's `.toctext { text-indent: 1em }` this way.
+    /// kindlegen compiles the TOC's `.toctext { text-indent: 1em }` this way,
+    /// and writes the value through sign and all — see [`indent_value`], which
+    /// is why a hanging indent's `-1em` survives and a `0` is still written.
     pub width: Option<String>,
     /// A bottom margin, as the value of a spacer `<div>` written after the
     /// element.
@@ -979,57 +982,85 @@ fn attribute_value(value: &str) -> Option<String> {
 
 /// Map one CSS length to the `height` value kindlegen writes for it.
 ///
-/// Measured, and this is kindlegen's table rather than CSS's. A number with no
-/// unit, and the absolute units `px`, `pt`, `in`, `cm`, `mm` and `pc`, are
-/// converted to whole pixels and written bare (`12pt` becomes `16`); `rem` is
-/// written bare too, as though it were a pixel value; `em` keeps its unit after
-/// rounding, and `ex` is halved into one (`2ex` becomes `1em`); a percentage
-/// keeps its sign (`5%` stays `5%`); and `ch`, `vw`, `vh` and anything else
-/// produce nothing at all.
-///
-/// Rounding is half away from zero, so `1.5px` is `2` and `2.5px` is `3`, and
-/// the result decides whether anything is emitted: at `0.3em` and `0.4em`
-/// nothing is, and at `0.5em` it becomes `1em`. That single test is what the
-/// `<blockquote>` for a left margin uses too, which is why a margin of `0.4em`
-/// indents nothing even though the value is not zero.
+/// The units are [`length_value`]'s. What this adds is the drop: rounding is
+/// half away from zero, so `1.5px` is `2` and `2.5px` is `3`, and a result
+/// below one is no height at all — at `0.3em` and `0.4em` nothing is written,
+/// at `0.5em` it becomes `1em`. That single test is what the `<blockquote>` for
+/// a left margin uses too, which is why a margin of `0.4em` indents nothing
+/// even though the value is not zero. A negative length goes the same way, as
+/// no height rather than a guessed one.
 ///
 /// `None` also covers a value that cannot be read — `auto`, `inherit`,
-/// `calc(…)`, `var(…)` — and a negative length, both treated as no height
-/// rather than guessed at.
+/// `calc(…)`, `var(…)`.
 fn height_value(value: &str) -> Option<String> {
-    let value = value.trim();
-    if value.starts_with('-') {
-        return None;
-    }
-    let digits_end = value
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(value.len());
-    let (number, unit) = value.split_at(digits_end);
-    let number: f32 = number.parse().ok()?;
-
-    match unit.trim().to_ascii_lowercase().as_str() {
-        // Whole units, written without one.
-        "" | "px" | "rem" => rounded(number, ""),
-        "pt" => rounded(number * 4.0 / 3.0, ""),
-        "in" => rounded(number * 96.0, ""),
-        "cm" => rounded(number * 96.0 / 2.54, ""),
-        "mm" => rounded(number * 96.0 / 25.4, ""),
-        "pc" => rounded(number * 16.0, ""),
-        // Relative, so each keeps a unit: two `ex` are one `em`.
-        "em" => rounded(number, "em"),
-        "ex" => rounded(number / 2.0, "em"),
-        "%" => rounded(number, "%"),
-        _ => None,
-    }
+    let (number, unit) = length_value(value)?;
+    let whole = round_half_away(number);
+    (whole >= 1.0).then(|| format!("{whole}{unit}"))
 }
 
-/// Round half away from zero, and drop a result that rounded to nothing.
-fn rounded(number: f32, unit: &str) -> Option<String> {
-    let whole = (number + 0.5).floor();
-    if whole < 1.0 {
-        return None;
+/// Map one CSS length to the `width` value a `text-indent` becomes.
+///
+/// The units are [`length_value`]'s — one length parser reads both declarations
+/// — and only [`height_value`]'s drop is missing: a `text-indent` is written
+/// through, sign and all. Measured on kindlegen 2.9, `0` is `0`, `0.4em` is
+/// `0em`, `0.5em` is `1em`, `-0.4em` is `-0em` and `-2em` is `-2em`; only a
+/// value or unit with no rule (`auto`, `2ch`) produces no attribute.
+///
+/// The negative half is what the EBPAJ template's hanging indent rests on:
+/// `text-indent: -Nem; padding-left: Nem`, where kindlegen keeps the first as
+/// `<div width="-1em">` and has no `padding` rule at all, so the indent is
+/// exactly what the legacy text must keep.
+fn indent_value(value: &str) -> Option<String> {
+    let (number, unit) = length_value(value)?;
+    Some(format!("{}{unit}", round_half_away(number)))
+}
+
+/// A CSS length as kindlegen reads it: the number (sign included) and the unit
+/// suffix it writes for it, or `None` for a value or unit it has no rule for.
+///
+/// `""` and `px`/`rem` are whole units written without one, `em` keeps its
+/// unit, `ex` is halved into one (`2ex` becomes `1em`), `%` keeps its own, and
+/// `ch`, `vw`, `vh` and the like produce nothing.
+fn length_value(value: &str) -> Option<(f32, &'static str)> {
+    let value = value.trim();
+    let (negative, rest) = match value.strip_prefix('-') {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, value),
+    };
+    let digits_end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(rest.len());
+    let (number, unit) = rest.split_at(digits_end);
+    let mut number: f32 = number.parse().ok()?;
+    if negative {
+        number = -number;
     }
-    Some(format!("{}{}", whole as i64, unit))
+    let (factor, suffix) = match unit.trim().to_ascii_lowercase().as_str() {
+        // Whole units, written without one.
+        "" | "px" | "rem" => (1.0, ""),
+        "pt" => (4.0 / 3.0, ""),
+        "in" => (96.0, ""),
+        "cm" => (96.0 / 2.54, ""),
+        "mm" => (96.0 / 25.4, ""),
+        "pc" => (16.0, ""),
+        // Relative, so each keeps a unit: two `ex` are one `em`.
+        "em" => (1.0, "em"),
+        "ex" => (0.5, "em"),
+        "%" => (1.0, "%"),
+        _ => return None,
+    };
+    Some((number * factor, suffix))
+}
+
+/// Round half away from zero, staying in `f32` so a magnitude that rounds to
+/// nothing keeps its sign: `-0.4` becomes `-0`, which is the `width` kindlegen
+/// writes.
+fn round_half_away(number: f32) -> f32 {
+    if number < 0.0 {
+        -((-number + 0.5).floor())
+    } else {
+        (number + 0.5).floor()
+    }
 }
 
 /// The top, bottom and left components of a `margin` shorthand.
@@ -1146,7 +1177,7 @@ fn compile_declarations(block: &str, align_expressible: bool) -> (Effect, Vec<St
                 Some(h) => effect.height = Some(h),
                 None => consumed = false,
             },
-            "text-indent" => match height_value(&value) {
+            "text-indent" => match indent_value(&value) {
                 Some(w) => effect.width = Some(w),
                 None => consumed = false,
             },
@@ -2232,6 +2263,59 @@ v { margin-left: 0.4em; }",
         assert_eq!(
             apply(r#"<p class="toctext">x</p>"#, &e),
             r#"<p class="toctext" width="1em">x</p>"#
+        );
+    }
+
+    #[test]
+    fn text_indent_is_written_through_even_when_it_rounds_to_nothing_or_is_negative() {
+        // Measured on kindlegen 2.9 (`analysis/kindlegen-features/FINDINGS.md`):
+        // unlike a margin, a `text-indent` becomes a `width` whatever its sign,
+        // and even when it rounds to zero. A margin that rounds away asks for
+        // nothing; a `text-indent` of `0` is still a declaration kindlegen
+        // wrote out, and the shape it writes it in matters — `0` with no unit,
+        // `0em` with one.
+        for (css, want) in [
+            (".x { text-indent: 0; }", "0"),
+            (".x { text-indent: 0.4em; }", "0em"),
+            (".x { text-indent: 0.5em; }", "1em"),
+            (".x { text-indent: 0.5%; }", "1%"),
+            (".x { text-indent: -0.4em; }", "-0em"),
+            (".x { text-indent: -2em; }", "-2em"),
+            (".x { text-indent: -10px; }", "-10"),
+        ] {
+            let e = effects_of(css);
+            assert_eq!(
+                apply(r#"<p class="x">t</p>"#, &e),
+                format!(r#"<p class="x" width="{}">t</p>"#, want),
+                "{css}"
+            );
+        }
+        // A length kindlegen has no rule for still compiles to nothing.
+        assert_eq!(apply("<p>t</p>", &effects_of(".x { text-indent: 2ch; }")), "<p>t</p>");
+    }
+
+    #[test]
+    fn an_ebpaj_hanging_indent_keeps_its_negative_width() {
+        // The EBPAJ template writes a hanging indent as
+        // `text-indent: -Nem; padding-left: Nem` (`.h-indent-1em` in
+        // `item/style/style-standard.css`). kindlegen has no `padding` rule at
+        // all, so its own build of such a book ships `<div width="-1em">`
+        // and nothing else — and dropping the indent as a negative margin that
+        // "rounds to nothing" would take the hanging indent away entirely.
+        let css = ".h-indent-1em { text-indent: -1em; padding-left: 1em; }";
+        let e = effects_of(css);
+        assert_eq!(
+            apply(r#"<p class="h-indent-1em">t</p>"#, &e),
+            r#"<p class="h-indent-1em" width="-1em">t</p>"#
+        );
+        // The compiled declaration leaves the sheet; the uncompiled one stays,
+        // for the reader that does apply stylesheets.
+        let c = compile(css);
+        assert!(!c.residual_css.contains("text-indent"), "{}", c.residual_css);
+        assert!(
+            c.residual_css.contains("padding-left: 1em"),
+            "{}",
+            c.residual_css
         );
     }
 
